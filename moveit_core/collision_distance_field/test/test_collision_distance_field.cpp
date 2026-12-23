@@ -49,6 +49,7 @@
 #include <sstream>
 #include <algorithm>
 #include <ctype.h>
+#include <limits>
 
 typedef collision_detection::CollisionEnvDistanceField DefaultCEnvType;
 
@@ -328,6 +329,98 @@ TEST_F(DistanceFieldCollisionDetectionTester, AttachedBodyTester)
   res = collision_detection::CollisionResult();
   cenv_->checkRobotCollision(req, res, robot_state, *acm_);
   ASSERT_TRUE(res.collision);
+}
+
+TEST_F(DistanceFieldCollisionDetectionTester, SelfProximityGradients)
+{
+  // check the right gripper palm against the left forearm only
+  acm_->setEntry("r_gripper_palm_link", "r_gripper_palm_link", false);
+  acm_->setEntry("r_gripper_palm_link", "l_forearm_link", false);
+
+  // put both links next to each other, away from the origin and from the rest of the robot
+  moveit::core::RobotState robot_state(robot_model_);
+  robot_state.setToDefaultValues();
+  robot_state.update();
+  const Eigen::Isometry3d palm_pose(Eigen::Translation3d(5.0, 1.0, 2.0) *
+                                    Eigen::AngleAxisd(1.0, Eigen::Vector3d(1.0, 2.0, 3.0).normalized()));
+  robot_state.updateStateWithLinkAt("r_gripper_palm_link", palm_pose);
+  robot_state.updateStateWithLinkAt("l_forearm_link", palm_pose * Eigen::Translation3d(-0.1, 0.0, 0.12));
+
+  collision_detection::CollisionRequest req;
+  collision_detection::CollisionResult res;
+  collision_detection::GroupStateRepresentationPtr gsr;
+  req.group_name = "whole_body";
+  std::static_pointer_cast<DefaultCEnvType>(cenv_)->getCollisionGradients(req, res, robot_state, acm_.get(), gsr);
+
+  const std::vector<std::string>& link_names = gsr->dfce_->link_names_;
+  const std::size_t palm =
+      std::distance(link_names.begin(), std::find(link_names.begin(), link_names.end(), "r_gripper_palm_link"));
+  const std::size_t forearm =
+      std::distance(link_names.begin(), std::find(link_names.begin(), link_names.end(), "l_forearm_link"));
+  ASSERT_LT(palm, link_names.size());
+  ASSERT_LT(forearm, link_names.size());
+
+  const collision_detection::GradientInfo& info = gsr->gradients_[palm];
+  ASSERT_FALSE(info.sphere_locations.empty());
+  for (std::size_t i = 0; i < info.sphere_locations.size(); ++i)
+  {
+    // brute force search for the closest of the points that fill the forearm
+    Eigen::Vector3d from_closest = Eigen::Vector3d::Constant(std::numeric_limits<double>::max());
+    for (const Eigen::Vector3d& point : gsr->link_body_decompositions_[forearm]->getCollisionPoints())
+    {
+      const Eigen::Vector3d from_point = info.sphere_locations[i] - point;
+      if (from_point.norm() < from_closest.norm())
+        from_closest = from_point;
+    }
+
+    EXPECT_EQ(info.types[i], collision_detection::SELF);
+    EXPECT_NEAR(info.distances[i], from_closest.norm(), 1.5 * collision_detection::DEFAULT_RESOLUTION);
+    EXPECT_NEAR(info.gradients[i].norm(), 1.0, 0.1);
+    EXPECT_GT(info.gradients[i].normalized().dot(from_closest.normalized()), 0.9);
+  }
+}
+
+TEST(PosedDistanceField, DistanceAndGradientFollowPose)
+{
+  const double resolution = 0.02;
+  collision_detection::PosedDistanceField field(Eigen::Vector3d(1.0, 1.0, 1.0), Eigen::Vector3d(-0.5, -0.5, -0.5),
+                                                resolution, 0.5);
+  const Eigen::Vector3d obstacle(0.0, 0.0, 0.0);
+  field.addPointsToField({ obstacle });
+
+  const Eigen::Vector3d inside(0.2, 0.1, -0.1);
+  const Eigen::Vector3d outside(0.0, 0.0, 0.7);
+
+  EigenSTL::vector_Isometry3d poses;
+  poses.push_back(Eigen::Isometry3d::Identity());
+  poses.push_back(Eigen::Isometry3d(Eigen::Translation3d(0.7, 0.0, 0.3)));
+  poses.push_back(Eigen::Isometry3d(Eigen::AngleAxisd(1.0, Eigen::Vector3d(1.0, 2.0, 3.0).normalized())));
+  poses.push_back(poses[1] * poses[2]);
+
+  for (const Eigen::Isometry3d& pose : poses)
+  {
+    SCOPED_TRACE(testing::Message() << "pose:\n" << pose.matrix());
+    field.updatePose(pose);
+
+    // the field is attached to the pose, so the obstacle and the query points move with it
+    Eigen::Vector3d query = pose * inside;
+    Eigen::Vector3d gradient;
+    bool in_bounds = false;
+    double distance =
+        field.getDistanceGradient(query.x(), query.y(), query.z(), gradient.x(), gradient.y(), gradient.z(), in_bounds);
+    const Eigen::Vector3d away_from_obstacle = query - pose * obstacle;
+    EXPECT_TRUE(in_bounds);
+    EXPECT_NEAR(distance, away_from_obstacle.norm(), resolution);
+    EXPECT_NEAR((gradient - away_from_obstacle.normalized()).norm(), 0.0, 0.05);
+
+    // no gradient outside of the field
+    query = pose * outside;
+    distance =
+        field.getDistanceGradient(query.x(), query.y(), query.z(), gradient.x(), gradient.y(), gradient.z(), in_bounds);
+    EXPECT_FALSE(in_bounds);
+    EXPECT_DOUBLE_EQ(distance, 0.5);
+    EXPECT_NEAR(gradient.norm(), 0.0, 1e-12);
+  }
 }
 
 int main(int argc, char** argv)

@@ -163,12 +163,12 @@ public:
   double getDistanceGradient(double x, double y, double z, double& gradient_x, double& gradient_y, double& gradient_z,
                              bool& in_bounds) const
   {
-    // Transpose of a rotation matrix equals its inverse, but computationally cheaper
-    Eigen::Vector3d rel_pos = pose_.linear().transpose() * Eigen::Vector3d(x, y, z);
+    Eigen::Vector3d rel_pos = pose_.inverse() * Eigen::Vector3d(x, y, z);
     double gx, gy, gz;
     double res = distance_field::PropagationDistanceField::getDistanceGradient(rel_pos.x(), rel_pos.y(), rel_pos.z(),
                                                                                gx, gy, gz, in_bounds);
-    Eigen::Vector3d grad = pose_ * Eigen::Vector3d(gx, gy, gz);
+    // The gradient is a direction, so the translation of the pose does not apply to it
+    Eigen::Vector3d grad = pose_.linear() * Eigen::Vector3d(gx, gy, gz);
     gradient_x = grad.x();
     gradient_y = grad.y();
     gradient_z = grad.z();
